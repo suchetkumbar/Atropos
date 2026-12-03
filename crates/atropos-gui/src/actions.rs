@@ -241,7 +241,8 @@ impl Actions {
         .ok();
         let mut a = Self::new(exec);
         a.journal = Some(journal);
-        a.history = Some(history::path());
+        // `None` (no history kept) on Unix without a private data folder.
+        a.history = history::path();
         a.read_env = |key| WindowsPlatform::new().cwd_and_env(key);
         a.me = Some(me);
         a.repaint = Some(ctx.clone());

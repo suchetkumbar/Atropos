@@ -1,6 +1,11 @@
 //! Subtree termination (spec §4.6): collect → pin + freeze top-down → settle (≤ 5 rounds) →
 //! contain in a Job Object → graceful → force → report. Members left alive are resumed so
 //! nothing stays frozen.
+//!
+//! Without a Job Object (Linux, macOS), the survivors of the graceful phase are frozen again
+//! and the subtree is settled once more before the force phase, so children born during the
+//! grace period (a supervisor respawning its worker) are forced too. A child whose parent has
+//! already exited was re-parented away and cannot be found this way (ADR 0010).
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -181,7 +186,7 @@ fn collect(
     platform: &mut dyn Platform,
     root: ProcKey,
     blocked: &dyn Fn(ProcKey) -> bool,
-) -> Option<Vec<Member>> {
+) -> Option<(Vec<Member>, HashSet<ProcKey>)> {
     let snap = scan(platform)?;
     let &ri = snap.index.get(&root)?;
     let mut members = Vec::new();
@@ -189,6 +194,18 @@ fn collect(
     for key in preorder(&snap, ri) {
         admit(platform, key, blocked, &mut members, &mut known);
     }
+    settle(platform, blocked, &mut members, &mut known);
+    Some((members, known))
+}
+
+/// Up to [`SETTLE_ROUNDS`] rescans: every process whose parent is a member is admitted (and
+/// frozen) too, until a scan finds none.
+fn settle(
+    platform: &mut dyn Platform,
+    blocked: &dyn Fn(ProcKey) -> bool,
+    members: &mut Vec<Member>,
+    known: &mut HashSet<ProcKey>,
+) {
     for _ in 0..SETTLE_ROUNDS {
         let Some(s) = scan(platform) else { break };
         let new: Vec<ProcKey> = s
@@ -205,10 +222,26 @@ fn collect(
             break;
         }
         for key in new {
-            admit(platform, key, blocked, &mut members, &mut known);
+            admit(platform, key, blocked, members, known);
         }
     }
-    Some(members)
+}
+
+/// Without a job (Linux, macOS, or members the job refused), a child born during the grace
+/// period would escape the force phase. Re-freeze every live member (a stopped process cannot
+/// fork) and settle again, so the late children are members before anything is forced.
+fn sweep_late_children(
+    platform: &mut dyn Platform,
+    blocked: &dyn Fn(ProcKey) -> bool,
+    members: &mut Vec<Member>,
+    known: &mut HashSet<ProcKey>,
+) {
+    for m in members.iter_mut().filter(|m| m.alive() && !m.frozen) {
+        if let Some(p) = &m.pin {
+            m.frozen = platform.suspend(p).is_ok();
+        }
+    }
+    settle(platform, blocked, members, known);
 }
 
 /// Step 5: resume everyone, send each its graceful request, wait up to the grace period.
@@ -298,7 +331,7 @@ pub fn kill_tree(
             members: vec![(root, Outcome::Protected)],
         };
     }
-    let Some(mut members) = collect(platform, root, blocked) else {
+    let Some((mut members, mut known)) = collect(platform, root, blocked) else {
         return TreeReport {
             members: vec![(root, Outcome::Gone)],
         };
@@ -314,6 +347,10 @@ pub fn kill_tree(
     }
     if !opts.force {
         graceful_phase(platform, &mut members, opts.grace, progress);
+    }
+    let contained = job.is_some() && members.iter().filter(|m| m.alive()).all(|m| m.in_job);
+    if !contained && members.iter().any(Member::alive) {
+        sweep_late_children(platform, blocked, &mut members, &mut known);
     }
     force_phase(platform, &mut members, job.as_ref(), progress);
     // 7. Never leave a survivor frozen; report.
@@ -403,6 +440,45 @@ mod tests {
             !alive(&mut f).contains(&77),
             "the late child was in the job"
         );
+    }
+
+    #[test]
+    fn without_a_job_a_child_born_during_the_grace_period_is_caught() {
+        // Linux / macOS: a supervisor that respawns its worker when asked to stop.
+        let mut f = FakePlatform::new(1);
+        f.without_jobs();
+        f.push_frame(vec![p(10, 1), p(50, 1)]);
+        f.set_strategy(k(10), Strategy::Signal);
+        f.spawn_on_resume(k(10), p(77, 10));
+        let r = kill_tree(&mut f, k(10), KillOpts::default(), &|_| false, &mut |_| {});
+        assert_eq!(
+            r.members,
+            vec![(k(10), Outcome::Terminated), (k(77), Outcome::Terminated)]
+        );
+        assert_eq!(alive(&mut f), [50], "the late child did not survive");
+        assert_eq!(
+            f.suspend_count(k(77)),
+            1,
+            "frozen before the kill, so it could not fork again"
+        );
+    }
+
+    #[test]
+    fn without_a_job_the_late_childs_protected_status_is_respected() {
+        let mut f = FakePlatform::new(1);
+        f.without_jobs();
+        f.push_frame(vec![p(10, 1)]);
+        f.set_strategy(k(10), Strategy::Signal);
+        f.spawn_on_resume(k(10), p(77, 10));
+        let r = kill_tree(
+            &mut f,
+            k(10),
+            KillOpts::default(),
+            &|key| key == k(77),
+            &mut |_| {},
+        );
+        assert_eq!(r.members[1], (k(77), Outcome::Protected));
+        assert!(alive(&mut f).contains(&77));
     }
 
     #[test]

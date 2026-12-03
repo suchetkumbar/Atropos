@@ -4,7 +4,9 @@
 //!
 //! The file lives in the user's own profile folder (readable by that account, SYSTEM and
 //! administrators, like everything there). Environment values are stored as they were, because
-//! Restart needs them; the UI never shows them. The file is append-only, bad lines are skipped,
+//! Restart needs them; the UI never shows them. On macOS and Linux the folder is created `0700`
+//! and the file `0600` (and tightened if an older version left them wider), and there is no
+//! history at all when only the shared `/tmp` is available ([`crate::paths::private_data_dir`]). The file is append-only, bad lines are skipped,
 //! and past [`MAX_BYTES`] it is rotated to `history.1.jsonl` (one old generation is kept).
 
 use std::io::Write as _;
@@ -62,10 +64,36 @@ impl Entry {
     }
 }
 
-/// `history.jsonl` in the data folder (`%LOCALAPPDATA%\Atropos` on Windows).
+/// `history.jsonl` in the private data folder (`%LOCALAPPDATA%\Atropos` on Windows), or
+/// `None` when there is no private folder (history is then not kept).
 #[must_use]
-pub fn path() -> PathBuf {
-    crate::paths::data_dir().join("history.jsonl")
+pub fn path() -> Option<PathBuf> {
+    path_in(crate::paths::private_data_dir())
+}
+
+fn path_in(dir: Option<PathBuf>) -> Option<PathBuf> {
+    dir.map(|d| d.join("history.jsonl"))
+}
+
+/// Opens `path` for appending; on Unix it is created `0600`, never through a symbolic link,
+/// and tightened to `0600` if it was wider.
+fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let f = o.open(path)?;
+        if f.metadata()?.permissions().mode() & 0o077 != 0 {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    {
+        o.open(path)
+    }
 }
 
 /// The rotated generation of `path`.
@@ -111,7 +139,7 @@ pub fn capture(statics: &Statics, env: &Field<ProcEnv>) -> Option<Launch> {
 /// If the folder or file cannot be written (e.g. locked by another program).
 pub fn append(path: &Path, e: &Entry, max: u64) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::paths::ensure_private_dir(dir)?;
     }
     if std::fs::metadata(path).is_ok_and(|m| m.len() >= max) {
         std::fs::rename(path, rotated(path))?;
@@ -119,11 +147,7 @@ pub fn append(path: &Path, e: &Entry, max: u64) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(e).map_err(std::io::Error::other)?;
     line.push(b'\n');
     // One write per line: appends from two Atropos windows interleave by whole lines.
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(&line)
+    open_private(path)?.write_all(&line)
 }
 
 /// Every readable entry, oldest first (the rotated generation, then the current file).
@@ -233,6 +257,35 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(text.lines().count(), 2, "one JSON object per line");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_and_its_folder_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("perms");
+        let folder = d.join("state").join("atropos");
+        let p = folder.join("history.jsonl");
+        append(&p, &entry(1, Some(launch(&d))), MAX_BYTES).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&p), 0o600);
+        // A file left readable by an older version is tightened on the next append.
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        append(&p, &entry(2, None), MAX_BYTES).unwrap();
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&p), 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn there_is_no_history_file_without_a_private_folder() {
+        assert_eq!(path_in(None), None);
+        assert_eq!(
+            path_in(Some(PathBuf::from("/home/jö/.local/state/atropos"))),
+            Some(PathBuf::from("/home/jö/.local/state/atropos").join("history.jsonl"))
+        );
     }
 
     #[test]

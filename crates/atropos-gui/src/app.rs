@@ -518,8 +518,9 @@ impl AtroposApp {
                 {
                     self.history.open = !self.history.open;
                     if self.history.open {
-                        self.history.entries =
-                            atropos_core::history::read(&atropos_core::history::path());
+                        self.history.entries = atropos_core::history::path()
+                            .map(|p| atropos_core::history::read(&p))
+                            .unwrap_or_default();
                     }
                 }
                 if ui
@@ -804,7 +805,9 @@ impl AtroposApp {
         now: Instant,
     ) {
         if self.actions.take_history_changed() && self.history.open {
-            self.history.entries = atropos_core::history::read(&atropos_core::history::path());
+            self.history.entries = atropos_core::history::path()
+                .map(|p| atropos_core::history::read(&p))
+                .unwrap_or_default();
         }
         if !self.history.open {
             return;

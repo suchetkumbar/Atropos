@@ -6,7 +6,9 @@
 //! | macOS | `~/Library/Application Support/Atropos` | same |
 //! | Linux | `$XDG_STATE_HOME/atropos` (`~/.local/state/atropos`) | `$XDG_CONFIG_HOME/atropos` (`~/.config/atropos`) |
 //!
-//! When the variables are missing or empty, `<temp>/Atropos` (a portable copy still runs).
+//! When the variables are missing or empty, `<temp>/Atropos` (a portable copy still runs),
+//! except for [`private_data_dir`]: on macOS and Linux `/tmp` is shared, so files holding
+//! secrets get no folder there.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -40,12 +42,53 @@ fn fallback() -> PathBuf {
 pub fn data_dir_for(os: Os, get: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     let dir = match os {
         Os::Windows => var(&get, "LOCALAPPDATA").map(|d| d.join("Atropos")),
+        Os::MacOs | Os::Linux => private_data_dir_for(os, get),
+    };
+    dir.unwrap_or_else(fallback)
+}
+
+/// [`data_dir_for`] for files that hold secrets (the kill history keeps environment values):
+/// `None` on macOS and Linux when only the shared temp folder is left, because every user can
+/// read `/tmp` and plant files or links there. On Windows `%TEMP%` lies inside the user's own
+/// profile, so the fallback stays.
+pub fn private_data_dir_for(os: Os, get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    match os {
+        Os::Windows => Some(data_dir_for(os, get)),
         Os::MacOs => var(&get, "HOME").map(|h| h.join("Library/Application Support/Atropos")),
         Os::Linux => var(&get, "XDG_STATE_HOME")
             .or_else(|| var(&get, "HOME").map(|h| h.join(".local/state")))
             .map(|d| d.join("atropos")),
-    };
-    dir.unwrap_or_else(fallback)
+    }
+}
+
+/// This user's data folder for secret-bearing files, if there is a private one.
+#[must_use]
+pub fn private_data_dir() -> Option<PathBuf> {
+    private_data_dir_for(OS, |k| std::env::var_os(k))
+}
+
+/// Creates `dir` (and its parents); on Unix the folder itself is made, or tightened to,
+/// `0700` (readable by this user only).
+///
+/// # Errors
+/// If the folder cannot be created or its permissions cannot be set.
+pub fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
 }
 
 /// Where `config.toml` lives.
@@ -154,6 +197,22 @@ mod tests {
                 std::env::temp_dir().join("Atropos")
             );
         }
+    }
+
+    #[test]
+    fn private_data_never_falls_back_to_the_shared_temp_folder_on_unix() {
+        for os in [Os::MacOs, Os::Linux] {
+            assert_eq!(private_data_dir_for(os, |_| None), None, "{os:?}");
+        }
+        assert_eq!(
+            private_data_dir_for(Os::Linux, env(&[("HOME", "/home/jö")])),
+            Some(Path::new("/home/jö/.local/state/atropos").to_path_buf())
+        );
+        // On Windows %TEMP% is inside the user's own profile, so the fallback is private.
+        assert_eq!(
+            private_data_dir_for(Os::Windows, |_| None),
+            Some(std::env::temp_dir().join("Atropos"))
+        );
     }
 
     #[test]

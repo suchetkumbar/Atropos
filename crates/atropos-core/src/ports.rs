@@ -21,6 +21,11 @@ pub enum TcpState {
     Other(u32),
 }
 
+/// [`Socket::owner`] of a socket whose process Atropos cannot see (another user's or a system
+/// process, read without root on Linux / macOS). No real process has this PID, so such a
+/// socket never maps to a process, but it still counts as "port in use".
+pub const UNKNOWN_OWNER: u32 = u32::MAX;
+
 /// One socket and the PID that owns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Socket {
@@ -29,7 +34,17 @@ pub struct Socket {
     /// TCP only, and only when connected.
     pub remote: Option<SocketAddr>,
     pub state: Option<TcpState>,
+    /// The owning PID, or [`UNKNOWN_OWNER`].
     pub owner: u32,
+}
+
+/// Whether `port` is in use by a socket whose owner Atropos cannot see: the port is **not**
+/// free even when [`owners`] finds nobody.
+#[must_use]
+pub fn held_by_unknown(sockets: &[Socket], port: u16) -> bool {
+    sockets
+        .iter()
+        .any(|s| s.owner == UNKNOWN_OWNER && s.local.port() == port)
 }
 
 /// A Windows service and the process hosting it.
@@ -124,6 +139,21 @@ mod tests {
             port_from_network(u32::from_ne_bytes([0xFF, 0xFF, 0xAB, 0xCD])),
             65535
         );
+    }
+
+    #[test]
+    fn a_port_held_by_a_process_we_cannot_see_is_not_free() {
+        let hidden = sock(
+            Proto::Tcp,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            5432,
+            Some(TcpState::Listen),
+            UNKNOWN_OWNER,
+        );
+        assert!(held_by_unknown(&[hidden], 5432));
+        assert!(!held_by_unknown(&[hidden], 5433));
+        let mine = sock(Proto::Tcp, IpAddr::V4(Ipv4Addr::LOCALHOST), 3000, None, 11);
+        assert!(!held_by_unknown(&[mine], 3000));
     }
 
     #[test]

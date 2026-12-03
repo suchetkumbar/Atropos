@@ -83,6 +83,14 @@ impl Model {
         self.refresh();
     }
 
+    /// Whether the collector must read sockets (the search has a `:port` term). The main loop
+    /// sends this as `Interest::want_ports`; without it `Frame::sockets` stays `None` and a
+    /// port search matches nothing.
+    #[must_use]
+    pub fn wants_ports(&self) -> bool {
+        self.filter.has_port_term()
+    }
+
     /// The selected process, if any.
     #[must_use]
     pub fn selected_key(&self) -> Option<ProcKey> {
@@ -369,6 +377,38 @@ pub(crate) mod tests {
         m.on_key(key(KeyCode::Esc));
         assert_eq!(m.search, "");
         assert_eq!(pids(&m).len(), 5);
+    }
+
+    #[test]
+    fn a_port_search_asks_the_collector_for_sockets() {
+        let mut m = model();
+        assert!(!m.wants_ports());
+        m.on_key(key(KeyCode::Char('/')));
+        for c in ":3000".chars() {
+            m.on_key(key(KeyCode::Char(c)));
+        }
+        assert!(m.wants_ports(), "a :port term needs socket data");
+        m.on_key(key(KeyCode::Esc));
+        assert!(!m.wants_ports(), "cleared search: no more socket reads");
+    }
+
+    #[test]
+    fn a_port_search_finds_the_owner_once_sockets_arrive() {
+        let mut m = model();
+        m.on_key(key(KeyCode::Char('/')));
+        for c in ":3000".chars() {
+            m.on_key(key(KeyCode::Char(c)));
+        }
+        let mut f = frame();
+        f.sockets = Some(Arc::new(vec![atropos_core::ports::Socket {
+            proto: atropos_core::ports::Proto::Tcp,
+            local: "127.0.0.1:3000".parse().unwrap(),
+            remote: None,
+            state: Some(atropos_core::ports::TcpState::Listen),
+            owner: 4,
+        }]));
+        m.set_frame(Arc::new(f));
+        assert_eq!(pids(&m), vec![4]);
     }
 
     #[test]

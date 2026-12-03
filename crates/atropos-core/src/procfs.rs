@@ -69,6 +69,51 @@ pub fn parse_btime(proc_stat: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// The boot time that keys use, pinned for the whole boot. The kernel re-derives `btime` from
+/// the wall clock on every read, so it moves after a clock step (NTP, `settimeofday`) and
+/// jitters by a second; keys built from a later read would no longer match. The first run of
+/// a boot records `"<boot_id> <btime>"` (`cache`); every later run reuses it.
+///
+/// Returns the boot time and, when the record must be (re)written, its new text. Without a
+/// `boot_id` nothing is recorded and `fresh` is used.
+#[must_use]
+pub fn stable_btime(boot_id: &str, cache: Option<&str>, fresh: u64) -> (u64, Option<String>) {
+    let boot_id = boot_id.trim();
+    if boot_id.is_empty() {
+        return (fresh, None);
+    }
+    let recorded = cache.and_then(|c| {
+        let (id, t) = c.trim().split_once(' ')?;
+        (id == boot_id).then(|| t.trim().parse::<u64>().ok())?
+    });
+    match recorded {
+        Some(t) => (t, None),
+        None => (fresh, Some(format!("{boot_id} {fresh}\n"))),
+    }
+}
+
+/// The last component of a `/`-separated path.
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The untruncated image name. The kernel cuts `comm` to `limit` bytes (15 on Linux, 16 on
+/// macOS); when it is that long, the first candidate path (exe, then `argv[0]`) whose file
+/// name starts with it gives the full name. Shorter names are kept as they are, so
+/// `python3` stays `python3` even though its exe is `python3.12`.
+#[must_use]
+pub fn full_image(comm: &str, limit: usize, candidates: &[&str]) -> String {
+    if comm.len() < limit {
+        return comm.to_owned();
+    }
+    candidates
+        .iter()
+        .map(|c| basename(c))
+        .find(|name| name.len() > comm.len() && name.starts_with(comm))
+        .unwrap_or(comm)
+        .to_owned()
+}
+
 /// The number in a `Key:   123 kB` line, in bytes (`kB` lines) or as is.
 fn kb_field(text: &str, key: &str) -> Option<u64> {
     let rest = text.lines().find_map(|l| l.strip_prefix(key))?;
@@ -247,6 +292,60 @@ mod tests {
         assert_eq!(
             parse_btime("cpu  1 2 3\nbtime 1767225600\nprocesses 9\n"),
             Some(btime)
+        );
+    }
+
+    #[test]
+    fn btime_is_pinned_per_boot() {
+        let boot = "6f1c0d6e-1b7a-4c33-9d2e-0a7b5c4d3e21";
+        // First run of this boot: the fresh value is used and recorded.
+        assert_eq!(
+            stable_btime(boot, None, 1000),
+            (1000, Some(format!("{boot} 1000\n")))
+        );
+        // Later runs of the same boot keep the recorded value, even if the clock stepped.
+        assert_eq!(
+            stable_btime(boot, Some(&format!("{boot} 1000\n")), 1003),
+            (1000, None)
+        );
+        // A record from an earlier boot, or garbage, is replaced.
+        assert_eq!(
+            stable_btime(boot, Some("another-boot 900\n"), 1003),
+            (1003, Some(format!("{boot} 1003\n")))
+        );
+        assert_eq!(
+            stable_btime(boot, Some("junk"), 7),
+            (7, Some(format!("{boot} 7\n")))
+        );
+        // Without a boot id nothing can be recorded safely.
+        assert_eq!(stable_btime("", Some(" 5\n"), 7), (7, None));
+    }
+
+    #[test]
+    fn truncated_names_are_completed_from_the_exe_or_argv0() {
+        let long = "rust-analyzer-proc-macro-srv";
+        assert_eq!(
+            full_image("rust-analyzer-p", 15, &[&format!("/usr/lib/{long}"), "x"]),
+            long
+        );
+        // argv[0] is used when the exe link is unreadable (empty) or does not match.
+        assert_eq!(
+            full_image("jupyter-noteboo", 15, &["", "/opt/bin/jupyter-notebook"]),
+            "jupyter-notebook"
+        );
+        // Short names are never touched (python3 stays python3, not python3.12).
+        assert_eq!(
+            full_image("python3", 15, &["/usr/bin/python3.12"]),
+            "python3"
+        );
+        // A full-length name with no matching source stays as the kernel gave it.
+        assert_eq!(
+            full_image("kworker/u16:2-e", 15, &["", ""]),
+            "kworker/u16:2-e"
+        );
+        assert_eq!(
+            full_image("com.docker.back", 15, &["/a/b/other"]),
+            "com.docker.back"
         );
     }
 

@@ -57,6 +57,8 @@ pub struct FakePlatform {
     suspend_log: Vec<ProcKey>,
     on_resume: HashMap<ProcKey, Vec<RawProc>>,
     jobs: Vec<HashSet<ProcKey>>,
+    /// Behave like Linux / macOS: `create_job` is `Unsupported`.
+    no_jobs: bool,
     consoles: HashMap<ProcKey, Vec<u32>>,
 }
 
@@ -112,6 +114,11 @@ impl FakePlatform {
     /// job, as Windows does for job members).
     pub fn spawn_on_resume(&mut self, parent: ProcKey, child: RawProc) {
         self.on_resume.entry(parent).or_default().push(child);
+    }
+
+    /// Makes `create_job` fail with `Unsupported`, as on Linux and macOS.
+    pub fn without_jobs(&mut self) {
+        self.no_jobs = true;
     }
 
     /// Scripts `console_processes(key)`.
@@ -270,6 +277,9 @@ impl Platform for FakePlatform {
     }
 
     fn create_job(&mut self) -> Result<Job> {
+        if self.no_jobs {
+            return Err(CoreError::Unsupported);
+        }
         self.jobs.push(HashSet::new());
         Ok(Job {
             handle: JobHandle::Fake(self.jobs.len() - 1),

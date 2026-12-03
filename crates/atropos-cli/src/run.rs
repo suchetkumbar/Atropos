@@ -158,6 +158,9 @@ struct PortOut {
     schema: u8,
     port: u16,
     owners: Vec<OwnerOut>,
+    /// The port is in use by a process Atropos cannot see (another user's, without root).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hidden_owner: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     action: Option<ActionOut>,
 }
@@ -415,6 +418,7 @@ pub fn port(env: &mut Env<'_>, port: u16, kill_args: Option<KillArgs>) -> u8 {
     let snap = scan(env.platform);
     let sockets = env.platform.sockets().unwrap_or_default();
     let found = owners(&snap, &sockets, port);
+    let hidden_owner = found.is_empty() && atropos_core::ports::held_by_unknown(&sockets, port);
     let owners_out: Vec<OwnerOut> = found
         .iter()
         .map(|(k, s)| OwnerOut {
@@ -435,7 +439,13 @@ pub fn port(env: &mut Env<'_>, port: u16, kill_args: Option<KillArgs>) -> u8 {
         })
         .collect();
     if !env.json {
-        if owners_out.is_empty() {
+        if hidden_owner {
+            let _ = writeln!(
+                env.out,
+                "Port {port} is in use by a process Atropos cannot see (another user's or a \
+                 system process); run as administrator/root to identify it"
+            );
+        } else if owners_out.is_empty() {
             let _ = writeln!(env.out, "Nothing is using port {port}");
         }
         for o in &owners_out {
@@ -479,6 +489,7 @@ pub fn port(env: &mut Env<'_>, port: u16, kill_args: Option<KillArgs>) -> u8 {
                 schema: SCHEMA,
                 port,
                 owners: owners_out,
+                hidden_owner,
                 action,
             },
         );
@@ -938,6 +949,32 @@ mod tests {
         assert_eq!(r.out, "{\"schema\":1,\"port\":9999,\"owners\":[]}\n");
         let human = run(&mut fake(), false, false, |e| port(e, 9999, None));
         assert!(human.out.contains("Nothing is using port 9999"));
+    }
+
+    #[test]
+    fn a_port_held_by_an_unseen_process_is_not_reported_free() {
+        let mut f = fake();
+        f.sockets.push(Socket {
+            proto: Proto::Tcp,
+            local: "0.0.0.0:5432".parse().unwrap(),
+            remote: None,
+            state: Some(TcpState::Listen),
+            owner: atropos_core::ports::UNKNOWN_OWNER,
+        });
+        let human = run(&mut f, false, false, |e| port(e, 5432, None));
+        assert_eq!(human.code, 1, "no owner to act on");
+        assert!(!human.out.contains("Nothing is using"), "{}", human.out);
+        assert!(human.out.contains("cannot see"), "{}", human.out);
+        let json = run(&mut f, true, false, |e| port(e, 5432, None));
+        assert_eq!(
+            json.out,
+            "{\"schema\":1,\"port\":5432,\"owners\":[],\"hidden_owner\":true}\n"
+        );
+        // wait-port keeps waiting: the port is not free.
+        let w = run(&mut f, false, false, |e| {
+            wait_port(e, 5432, Duration::from_millis(100))
+        });
+        assert_eq!(w.code, 4);
     }
 
     #[test]

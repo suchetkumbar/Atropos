@@ -92,10 +92,13 @@ fn main() -> anyhow::Result<()> {
     let me = atropos_core::platform::current_process_key()
         .map_err(|e| anyhow::anyhow!("cannot read own process identity: {e}"))?;
     let collector = collector::spawn_with(Box::new(Native::new()), Box::new(|| {}), Vec::new())?;
-    let _ = collector.interest.send(Interest {
+    let interest = |want_ports| Interest {
         visibility: Visibility::Focused,
+        want_ports,
         ..Interest::default()
-    });
+    };
+    let mut sent_ports = false;
+    let _ = collector.interest.send(interest(sent_ports));
     let (done_tx, done_rx) = crossbeam_channel::unbounded();
     let mut model = Model::new(me);
     let mut terminal = ratatui::init();
@@ -124,6 +127,14 @@ fn main() -> anyhow::Result<()> {
                     start_kill(model.frame.clone(), me, key, tree, done_tx.clone());
                 }
                 Command::None => {}
+            }
+            // A `:port` search needs socket data; ask only while one is typed.
+            if model.wants_ports() != sent_ports {
+                sent_ports = model.wants_ports();
+                let _ = collector.interest.send(Interest {
+                    refresh_now: true,
+                    ..interest(sent_ports)
+                });
             }
         }
     })();

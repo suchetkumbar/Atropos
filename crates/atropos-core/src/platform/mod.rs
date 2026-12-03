@@ -98,6 +98,9 @@ pub struct RawProc {
     /// Cumulative bytes read / written (all I/O, as Task Manager's disk columns approximate).
     pub read_bytes: u64,
     pub write_bytes: u64,
+    /// Who the process belongs to, for the policy's "other session" warning (another user, or
+    /// a system service): the Terminal Services session on Windows, the real UID on Linux and
+    /// macOS (ADR 0010). Only equality with Atropos's own value matters.
     pub session: u32,
     /// Every thread is waiting with reason `Suspended`.
     pub suspended: bool,

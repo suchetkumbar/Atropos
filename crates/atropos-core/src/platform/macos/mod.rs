@@ -9,7 +9,12 @@
 //!   the queue and refuses once it reports an exit. Only an exit, reap and full PID wrap
 //!   between that check and the `kill(2)` call could slip through (ADR 0009).
 //! - Ports and file locks come from `/usr/sbin/lsof -F` (part of macOS; `libc` has no
-//!   binding for the socket / vnode `proc_pidfdinfo` structures, ADR 0009).
+//!   binding for the socket / vnode `proc_pidfdinfo` structures, ADR 0009). Without root lsof
+//!   sees only our own processes, so `/usr/sbin/netstat -an` (which lists every user's
+//!   sockets, without owners) adds the rest with an unknown owner: such a port is in use, not
+//!   free (ADR 0010).
+//! - `RawProc::session` is the real UID (another user = "other session", as on Windows), and
+//!   `RawProc::image` is completed from the exe path when `pbi_comm` was cut to 16 bytes.
 //! - No job objects, affinity, efficiency mode, services, console siblings or Restart here:
 //!   `Unsupported` / empty.
 
@@ -25,6 +30,7 @@ use crate::engine::kill::Strategy;
 use crate::pin::{Access, Job, PinError, PinHandle, Pinned};
 use crate::ports::{ServiceInfo, Socket};
 use crate::procfs::UNIX_EPOCH_FILETIME;
+use crate::procfs::full_image;
 use crate::statics::{Protection, Statics};
 use crate::tune::{Priority, Tune, Tuning};
 use crate::{CoreError, Field, ProcKey, Result};
@@ -219,6 +225,30 @@ fn c_text(bytes: &[libc::c_char]) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
+/// `MAXCOMLEN`: `pbi_comm` holds at most this many bytes of the name.
+const COMM_LEN: usize = 16;
+
+/// The executable path of `pid` (`proc_pidpath`), if readable.
+fn pid_path(pid: i32) -> Option<String> {
+    let mut path = vec![0u8; 4096];
+    // SAFETY: `path` holds 4096 writable bytes (PROC_PIDPATHINFO_MAXSIZE).
+    let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast::<c_void>(), 4096) };
+    let n = usize::try_from(n).ok().filter(|n| *n > 0)?;
+    path.truncate(n);
+    Some(String::from_utf8_lossy(&path).into_owned())
+}
+
+/// `netstat -an -p <proto>` output (every user's sockets, no owners); empty if it fails.
+fn netstat(proto: &str) -> String {
+    std::process::Command::new("/usr/sbin/netstat")
+        .args(["-an", "-p", proto])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
 fn lsof(args: &[&std::ffi::OsStr]) -> Result<String> {
     let out = std::process::Command::new("/usr/sbin/lsof")
         .args(args)
@@ -348,14 +378,21 @@ impl Platform for MacPlatform {
             // Other users' task info is refused: their CPU and memory read as 0.
             let t = taskinfo(pid);
             let ticks = t.map_or(0, |t| t.pti_total_user + t.pti_total_system);
+            let comm = c_text(&b.pbi_comm);
+            let image = if comm.len() < COMM_LEN {
+                comm
+            } else {
+                full_image(&comm, COMM_LEN, &[&pid_path(pid).unwrap_or_default()])
+            };
             let mut raw = RawProc::new(
                 ProcKey {
                     pid: b.pbi_pid,
                     create_time: start_of(&b),
                 },
                 b.pbi_ppid,
-                &c_text(&b.pbi_comm),
+                &image,
             );
+            raw.session = b.pbi_ruid;
             raw.cpu_100ns = ticks.saturating_mul(numer) / denom / 100;
             raw.private_ws = t.map_or(0, |t| t.pti_resident_size);
             raw.threads = t.map_or(0, |t| u32::try_from(t.pti_threadnum).unwrap_or(0));
@@ -388,14 +425,9 @@ impl Platform for MacPlatform {
         let Ok(pid) = i32::try_from(key.pid) else {
             return Statics::unavailable(&Field::Gone);
         };
-        let mut path = vec![0u8; 4096];
-        // SAFETY: `path` holds 4096 writable bytes (PROC_PIDPATHINFO_MAXSIZE).
-        let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast::<c_void>(), 4096) };
-        let exe_path = if n > 0 {
-            path.truncate(usize::try_from(n).unwrap_or(0));
-            Field::Ok(Arc::from(String::from_utf8_lossy(&path).as_ref()))
-        } else {
-            reason(errno())
+        let exe_path = match pid_path(pid) {
+            Some(p) => Field::Ok(Arc::from(p.as_str())),
+            None => reason(errno()),
         };
         let cmdline = match procargs(pid) {
             Ok(buf) => crate::macos_text::parse_procargs2(&buf).map_or(Field::Unsupported, |a| {
@@ -469,7 +501,12 @@ impl Platform for MacPlatform {
             "-F".as_ref(),
             "pPnT".as_ref(),
         ])?;
-        Ok(crate::macos_text::parse_lsof_sockets(&text))
+        let mut known = crate::macos_text::parse_lsof_sockets(&text);
+        let mut all = crate::macos_text::parse_netstat(&netstat("tcp"));
+        all.extend(crate::macos_text::parse_netstat(&netstat("udp")));
+        let hidden = crate::macos_text::unattributed(&all, &known);
+        known.extend(hidden);
+        Ok(known)
     }
 
     fn file_lockers(&mut self, path: &Path) -> Result<Vec<ProcKey>> {

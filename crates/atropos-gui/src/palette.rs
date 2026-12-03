@@ -349,8 +349,15 @@ fn status(
         (PaletteCmd::Lock(_), Some((_, Err(e)))) => e.clone(),
         (PaletteCmd::Lock(_), _) if found.is_empty() => "Nothing has it open.".into(),
         (PaletteCmd::Port(port), _) if found.is_empty() => {
-            if frame.sockets.is_some() {
-                format!("Nothing holds port {port}.")
+            if let Some(sockets) = &frame.sockets {
+                if atropos_core::ports::held_by_unknown(sockets, *port) {
+                    format!(
+                        "Port {port} is in use by a process Atropos cannot see (another \
+                         user's or a system process)."
+                    )
+                } else {
+                    format!("Nothing holds port {port}.")
+                }
             } else {
                 "Reading ports…".into()
             }
